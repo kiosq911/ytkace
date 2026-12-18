@@ -1,0 +1,131 @@
+# YTKACE（本家 itzzace/ytkace）の build-deb.yml と build-ipa.yml を 1 本にまとめた写し。
+# 違いは 3 つだけ:
+#   1. YouTube 本体の .ipa を URL ではなく、この fork の下書きリリース（tag_name = source_tag）から取る
+#   2. できた .ipa を artifact ではなく下書きリリース（ytkace-draft-<番号>）に置く
+#   3. 脱獄用の roothide 版は作らない（サイドロードに使うのは rootless 版だけ）
+# 本家のワークフローは触らない（Sync fork でぶつからないようにするため）。
+# YTKACE 本体（.deb）は、この fork の元のプログラムからここで組み立てる。出来合いの .deb は使わない。
+name: Create YTKACE app (from draft)
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_tag:
+        description: "tag_name of the draft release holding the decrypted YouTube IPA"
+        default: "ipa-src"
+        type: string
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build YTKACE deb (rootless)
+    runs-on: ubuntu-24.04
+    env:
+      THEOS: ${{ github.workspace }}/.theos
+      CI: true
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Test
+        run: python3 -m unittest discover -s Tests -v
+
+      - name: Cache Theos
+        id: cache-theos
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/.theos
+          key: roothide-theos-${{ runner.os }}-v1
+
+      - name: Setup
+        if: steps.cache-theos.outputs.cache-hit != 'true'
+        run: bash -c "$(curl -fsSL https://raw.githubusercontent.com/roothide/theos/master/bin/install-theos)"
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build
+        run: |
+          make clean
+          make package FINALPACKAGE=1 \
+            THEOS_PACKAGE_SCHEME=rootless \
+            DISABLE_ROOTLESS_COMPAT_WARNING=1
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: YTKACE-deb-rootless
+          path: packages/*.deb
+          if-no-files-found: error
+
+  package:
+    name: Inject into YouTube IPA
+    needs: build
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: YTKACE-deb-rootless
+          path: packages
+
+      - name: Setup
+        run: brew install ldid dpkg
+
+      - name: Download IPA from draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_TAG: ${{ inputs.source_tag }}
+        run: |
+          # 下書きリリースはタグで引けないので、一覧から tag_name で探す
+          asset_url=$(gh api "repos/${{ github.repository }}/releases?per_page=100" \
+            --jq "[.[] | select(.tag_name == \"$SOURCE_TAG\") | .assets[] | select(.name | endswith(\".ipa\"))][0].url")
+          if [ -z "$asset_url" ] || [ "$asset_url" = "null" ]; then
+            echo "::error::No .ipa found in release '$SOURCE_TAG'"
+            exit 1
+          fi
+          curl -sSL --fail -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/octet-stream" "$asset_url" -o YouTube.ipa
+          file_type=$(file --mime-type -b YouTube.ipa)
+          if [[ "$file_type" != "application/x-ios-app" && "$file_type" != "application/zip" ]]; then
+            echo "::error::Not a valid IPA. Detected type: $file_type."
+            exit 1
+          fi
+
+      - name: Inject
+        id: inject
+        run: |
+          mkdir deb-root
+          dpkg-deb -x packages/*.deb deb-root
+          export LDID="$(brew --prefix)/bin/ldid"
+          tweak_version="$(awk '/^Version:/ {print $2}' control)"
+          youtube_version="$(python3 - <<'PY'
+          import plistlib
+          import zipfile
+
+          with zipfile.ZipFile('YouTube.ipa') as archive:
+              info = next(name for name in archive.namelist()
+                          if name.startswith('Payload/') and name.endswith('.app/Info.plist'))
+              print(plistlib.loads(archive.read(info))['CFBundleShortVersionString'])
+          PY
+          )"
+          output="YTKACE_${tweak_version}_YouTube_${youtube_version}.ipa"
+          # Open in YTKACE の Safari 拡張（設定でオンにするまで効かない）
+          bash Scripts/build-safari-extension.sh safari-extension iphoneos
+          SAFARI_EXTENSION_APPEX=safari-extension/OpenInYTKACE.appex \
+            bash Scripts/sideload-repack.sh YouTube.ipa deb-root/var/jb/Library/MobileSubstrate/DynamicLibraries/YTKACE.dylib "$output"
+          bash Tools/verify-artifacts.sh deb-root/var/jb/Library/MobileSubstrate/DynamicLibraries/YTKACE.dylib "$output"
+          unzip -l "$output" | grep -q 'PlugIns/OpenInYTKACE.appex/OpenInYTKACE$'
+          echo "ipa=$output" >> "$GITHUB_OUTPUT"
+          echo "tweak_version=$tweak_version" >> "$GITHUB_OUTPUT"
+
+      - name: Upload to GitHub Releases (draft)
+        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+        with:
+          tag_name: ytkace-draft-${{ github.run_number }}
+          name: YTKACE v${{ steps.inject.outputs.tweak_version }} (draft ${{ github.run_number }})
+          files: ${{ steps.inject.outputs.ipa }}
+          draft: true
