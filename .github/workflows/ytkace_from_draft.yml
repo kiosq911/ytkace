@@ -14,6 +14,10 @@ on:
         description: "tag_name of the draft release holding the decrypted YouTube IPA"
         default: "ipa-src"
         type: string
+      safari_extension:
+        description: "Open in YTKACE の Safari 拡張も入れる（Xcode が要るので macOS で回す。macOS は混むと取り消される）"
+        default: false
+        type: boolean
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -64,7 +68,8 @@ jobs:
   package:
     name: Inject into YouTube IPA
     needs: build
-    runs-on: macos-latest
+    # 埋め込みと署名は python と ldid だけで済むので、ふだんは Linux で回す（2026-12-19: macOS が混んで 2 回取り消された）
+    runs-on: ${{ inputs.safari_extension && 'macos-latest' || 'ubuntu-24.04' }}
     steps:
       - uses: actions/checkout@v6
 
@@ -73,8 +78,20 @@ jobs:
           name: YTKACE-deb-rootless
           path: packages
 
-      - name: Setup
-        run: brew install ldid dpkg
+      - name: Setup (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install ldid dpkg
+          echo "LDID=$(brew --prefix)/bin/ldid" >> "$GITHUB_ENV"
+
+      - name: Setup (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          # Procursus の ldid（ソース: https://github.com/ProcursusTeam/ldid）
+          curl -sSL --fail -o "$RUNNER_TEMP/ldid" \
+            https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus8/ldid_linux_x86_64
+          chmod +x "$RUNNER_TEMP/ldid"
+          echo "LDID=$RUNNER_TEMP/ldid" >> "$GITHUB_ENV"
 
       - name: Download IPA from draft release
         env:
@@ -100,7 +117,6 @@ jobs:
         run: |
           mkdir deb-root
           dpkg-deb -x packages/*.deb deb-root
-          export LDID="$(brew --prefix)/bin/ldid"
           tweak_version="$(awk '/^Version:/ {print $2}' control)"
           youtube_version="$(python3 - <<'PY'
           import plistlib
@@ -113,12 +129,17 @@ jobs:
           PY
           )"
           output="YTKACE_${tweak_version}_YouTube_${youtube_version}.ipa"
-          # Open in YTKACE の Safari 拡張（設定でオンにするまで効かない）
-          bash Scripts/build-safari-extension.sh safari-extension iphoneos
-          SAFARI_EXTENSION_APPEX=safari-extension/OpenInYTKACE.appex \
-            bash Scripts/sideload-repack.sh YouTube.ipa deb-root/var/jb/Library/MobileSubstrate/DynamicLibraries/YTKACE.dylib "$output"
-          bash Tools/verify-artifacts.sh deb-root/var/jb/Library/MobileSubstrate/DynamicLibraries/YTKACE.dylib "$output"
-          unzip -l "$output" | grep -q 'PlugIns/OpenInYTKACE.appex/OpenInYTKACE$'
+          dylib=deb-root/var/jb/Library/MobileSubstrate/DynamicLibraries/YTKACE.dylib
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            # Open in YTKACE の Safari 拡張（設定でオンにするまで効かない。作るのに Xcode が要る）
+            bash Scripts/build-safari-extension.sh safari-extension iphoneos
+            SAFARI_EXTENSION_APPEX=safari-extension/OpenInYTKACE.appex \
+              bash Scripts/sideload-repack.sh YouTube.ipa "$dylib" "$output"
+            unzip -l "$output" | grep -q 'PlugIns/OpenInYTKACE.appex/OpenInYTKACE$'
+          else
+            bash Scripts/sideload-repack.sh YouTube.ipa "$dylib" "$output"
+          fi
+          bash Tools/verify-artifacts.sh "$dylib" "$output"
           echo "ipa=$output" >> "$GITHUB_OUTPUT"
           echo "tweak_version=$tweak_version" >> "$GITHUB_OUTPUT"
 
